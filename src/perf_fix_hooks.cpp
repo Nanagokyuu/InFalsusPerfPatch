@@ -123,6 +123,12 @@ struct ReflectionAnchors {
 
     const char* clsComponent = "Component";
     const char* mtdGetTransform = "get_transform";
+    const char* mtdGetGameObject = "get_gameObject";
+    const char* clsGameObject = "GameObject";
+    const char* mtdGetScene = "get_scene";
+    const char* nsSceneManagement = "UnityEngine.SceneManagement";
+    const char* clsScene = "Scene";
+    const char* mtdGetName = "get_name";
 
     const char* clsRenderTexture = "RenderTexture";
     const char* mtdRtGetWidth = "get_width";
@@ -136,6 +142,7 @@ struct ReflectionAnchors {
     const char* mtdVpSetTargetTexture = "set_targetTexture";
     const char* mtdVpPrepare = "Prepare";
     const char* mtdVpPlay = "Play";
+    const char* mtdVpGetClip = "get_clip";
     const char* mtdVpGetSkipOnDrop = "get_skipOnDrop";
     const char* mtdVpSetSkipOnDrop = "set_skipOnDrop";
 
@@ -179,6 +186,12 @@ struct Il2CppRay {
 };
 static_assert(sizeof(Il2CppRay) == 24, "UnityEngine.Ray must be 24 bytes");
 
+// Unity 6000.3 x64: Scene wraps a single 32-bit SceneHandle. Validate its size at runtime.
+struct Il2CppScene {
+    int32_t handle;
+};
+static_assert(sizeof(Il2CppScene) == 4, "UnityEngine.SceneManagement.Scene must be 4 bytes");
+
 // Exact IL2CPP x64 calling signatures
 using FnInputManagerUpdate = void (*)(void* self, void* method);
 using FnOnInputSystemEvent = void (*)(void* self, void* eventPtr, void* device, void* method);
@@ -210,6 +223,9 @@ using FnRtGetDim = int32_t (*)(void* self, void* method);
 using FnRtSetDim = void (*)(void* self, int32_t value, void* method);
 using FnRtRelease = void (*)(void* self, void* method);
 using FnVpSetTargetTexture = void (*)(void* self, void* rt, void* method);
+using FnComponentGetGameObject = void* (*)(void* self, const MethodInfo* method);
+using FnGameObjectGetScene = Il2CppScene (*)(void* self, const MethodInfo* method);
+using FnSceneGetName = Il2CppString* (*)(Il2CppScene* self, const MethodInfo* method);
 using FnVpGetSkipOnDrop = uint8_t (*)(void* self, void* method);
 using FnVpSetSkipOnDrop = void (*)(void* self, uint8_t value, void* method);
 using FnSetBlur3 = void (*)(void* self, int32_t layerIndex, float blurAmount, uint8_t isHigherResolution, void* method);
@@ -280,6 +296,13 @@ FnRtSetDim g_fn_rt_set_width = nullptr;
 FnRtGetDim g_fn_rt_get_height = nullptr;
 FnRtSetDim g_fn_rt_set_height = nullptr;
 FnRtRelease g_fn_rt_release = nullptr;
+FnComponentGetGameObject g_fn_component_get_game_object = nullptr;
+FnGameObjectGetScene g_fn_game_object_get_scene = nullptr;
+FnSceneGetName g_fn_scene_get_name = nullptr;
+using FnVpGetClip = void* (*)(void* self, const MethodInfo* method);
+using FnObjectGetName = Il2CppString* (*)(void* self, const MethodInfo* method);
+FnVpGetClip g_fn_vp_get_clip = nullptr;
+FnObjectGetName g_fn_object_get_name = nullptr;
 FnVpGetSkipOnDrop g_fn_vp_get_skip_on_drop = nullptr;
 FnVpSetSkipOnDrop g_fn_vp_set_skip_on_drop = nullptr;
 FnMreSlimSet g_fn_mre_set = nullptr;
@@ -1259,11 +1282,55 @@ void* Hook_Component_get_transform(void* self, void* method) {
     return g_orig_component_get_transform(self, method);
 }
 
-void EnsureVideoSkipOnDrop(void* videoPlayer) {
-    if (!g_cfg.enabled || !g_cfg.optimize_video_player || !videoPlayer || !g_fn_vp_set_skip_on_drop) {
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+template <size_t N>
+void CopyVideoTraceName(std::u16string_view name, char (&out)[N]) {
+    size_t i = 0;
+    for (const auto ch : name) {
+        if (i == N - 1) break;
+        out[i++] = ch >= 32 && ch <= 126 ? static_cast<char>(ch) : '?';
+    }
+    out[i] = '\0';
+}
+#endif
+
+void EnsureVideoSkipOnDrop(void* videoPlayer, unsigned traceId) {
+    if (!g_cfg.enabled || !g_cfg.optimize_video_player || !g_fn_vp_set_skip_on_drop ||
+        !g_fn_component_get_game_object || !g_fn_game_object_get_scene || !g_fn_scene_get_name ||
+        !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0 || !IsUnityObjectAlive(videoPlayer)) {
         return;
     }
+
+    // Use the player's owning scene, not the active scene (the game loads scenes additively).
+    void* gameObject = g_fn_component_get_game_object(videoPlayer, nullptr);
+    if (!IsUnityObjectAlive(gameObject)) return;
+    Il2CppScene scene = g_fn_game_object_get_scene(gameObject, nullptr);
+    const auto* sceneNameString = g_fn_scene_get_name(&scene, nullptr);
+    void* clip = g_fn_vp_get_clip(videoPlayer, nullptr);
+    const auto* clipNameString = IsUnityObjectAlive(clip) ? g_fn_object_get_name(clip, nullptr) : nullptr;
+    const auto sceneName = g_il2cpp.ReadString(sceneNameString);
+    const auto clipName = g_il2cpp.ReadString(clipNameString);
+    const bool forceAllowed = mousefix::CanForceVideoSkipOnDrop(sceneName, clipName);
+
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) {
+        char sceneText[96];
+        char clipText[128];
+        CopyVideoTraceName(sceneName, sceneText);
+        CopyVideoTraceName(clipName, clipText);
+        PerfFixLog("[Video trace %u] scene=%s clip=%s policy=%s", traceId,
+                   sceneText[0] ? sceneText : "<unknown>", clipText[0] ? clipText : "<unknown>",
+                   forceAllowed ? "eligible" : "preserve");
+    }
+#else
+    (void)traceId;
+#endif
+
+    if (!forceAllowed) return;
     if (!g_fn_vp_get_skip_on_drop || g_fn_vp_get_skip_on_drop(videoPlayer, nullptr) == 0) {
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+        if (traceId) PerfFixLog("[Video trace %u] write skipOnDrop=true", traceId);
+#endif
         g_fn_vp_set_skip_on_drop(videoPlayer, 1, nullptr);
     }
 }
@@ -1294,14 +1361,37 @@ void Hook_VideoPlayer_set_targetTexture(void* self, void* rt, void* method) {
     g_orig_vp_set_target_texture(self, rt, method);
 }
 
+void RunVideoLifecycleHook(void* self, void* method, FnVoidSelf original, const char* api) {
+    unsigned traceId = 0;
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    // Enough to cover startup/title without logging every later gameplay video.
+    static std::atomic<unsigned> calls{0};
+    if (g_cfg.enabled && g_cfg.optimize_video_player && calls.load(std::memory_order_relaxed) < 24) {
+        const unsigned i = calls.fetch_add(1, std::memory_order_relaxed);
+        if (i < 24) {
+            traceId = i + 1;
+            PerfFixLog("[Video trace %u] %s enter", traceId, api);
+        }
+    }
+#else
+    (void)api;
+#endif
+    EnsureVideoSkipOnDrop(self, traceId);
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) PerfFixLog("[Video trace %u] %s call original", traceId, api);
+#endif
+    original(self, method);
+#if defined(INFALSUS_PERFPATCH_TEST_VIDEO_TRACE)
+    if (traceId) PerfFixLog("[Video trace %u] %s returned", traceId, api);
+#endif
+}
+
 void Hook_VideoPlayer_Prepare(void* self, void* method) {
-    EnsureVideoSkipOnDrop(self);
-    g_orig_vp_prepare(self, method);
+    RunVideoLifecycleHook(self, method, g_orig_vp_prepare, "Prepare");
 }
 
 void Hook_VideoPlayer_Play(void* self, void* method) {
-    EnsureVideoSkipOnDrop(self);
-    g_orig_vp_play(self, method);
+    RunVideoLifecycleHook(self, method, g_orig_vp_play, "Play");
 }
 
 void Hook_RuntimeRendererFeaturesAccess_SetBlur(void* self,
@@ -2298,6 +2388,25 @@ DWORD WINAPI InitThreadProc(LPVOID) {
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetSkipOnDrop, 0));
             g_fn_vp_set_skip_on_drop = reinterpret_cast<FnVpSetSkipOnDrop>(
                 g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpSetSkipOnDrop, 1));
+
+            g_fn_vp_get_clip = reinterpret_cast<FnVpGetClip>(
+                g_il2cpp.ResolveMethodPointer(videoImg, kAnchors.nsUnityVideo, kAnchors.clsVideoPlayer, kAnchors.mtdVpGetClip, 0));
+            g_fn_object_get_name = reinterpret_cast<FnObjectGetName>(
+                g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsUnityObject, kAnchors.mtdGetName, 0));
+
+            const MethodInfo* getScene = g_il2cpp.FindMethodInfo(
+                coreImg, kAnchors.nsUnity, kAnchors.clsGameObject, kAnchors.mtdGetScene, 0);
+            Il2CppClass* sceneClass = g_il2cpp.FindClass(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene);
+            if (getScene && sceneClass && g_il2cpp.GetMethodReturnClass(getScene) == sceneClass &&
+                g_il2cpp.GetArrayElementSize(sceneClass) == static_cast<int32_t>(sizeof(Il2CppScene)) &&
+                g_il2cpp.CanReadStrings()) {
+                g_fn_component_get_game_object = reinterpret_cast<FnComponentGetGameObject>(
+                    g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsUnity, kAnchors.clsComponent, kAnchors.mtdGetGameObject, 0));
+                g_fn_game_object_get_scene = reinterpret_cast<FnGameObjectGetScene>(
+                    g_il2cpp.GetValidatedMethodPointer(getScene, "GameObject.get_scene"));
+                g_fn_scene_get_name = reinterpret_cast<FnSceneGetName>(
+                    g_il2cpp.ResolveMethodPointer(coreImg, kAnchors.nsSceneManagement, kAnchors.clsScene, kAnchors.mtdGetName, 0));
+            }
         }
 
         if (const Il2CppImage* renderImg = g_il2cpp.FindImage(kAnchors.imgGameCommonRendering)) {
@@ -2347,6 +2456,10 @@ DWORD WINAPI InitThreadProc(LPVOID) {
         }
 
         DiscoverDynamicLayouts(g_il2cpp, coreImg, gameImg, gameInputImg, miGetCursorLockMode);
+        if (g_cfg.optimize_video_player && (!g_fn_component_get_game_object || !g_fn_game_object_get_scene ||
+            !g_fn_scene_get_name || !g_fn_vp_get_clip || !g_fn_object_get_name || g_unity_obj_cached_ptr_offset < 0)) {
+            PerfFixLog("[WARN] Layer 7: cannot resolve VideoPlayer scene/clip identity; leaving skipOnDrop unchanged.");
+        }
     }
 
     if (g_stop_init.load(std::memory_order_acquire)) {

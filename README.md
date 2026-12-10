@@ -7,7 +7,7 @@
 > 根治《In Falsus》（Unity 6000 / IL2CPP）多项核心性能与稳定性缺陷的轻量级运行时补丁（v1.3.0）：  
 > 1. **高回报率鼠标 / BongoCat 叠加窗体掉帧**（Layer 1–5：PhysX / 光标 / 分辨率 / 视觉写入批处理）  
 > 2. **长时间打歌越玩越卡 / OOM 与 CrossOver 逐局延迟漂移**（Layer 6 & 8：1000 Hz 音频时钟僵尸线程泄漏 + 原生 `RenderTexture` 泄漏）  
-> 3. **魔王曲 2K (2560×1440) VP8 过场 CG 与特效卡顿**（Layer 7：默认无损保护 `skipOnDrop` 并按屏幕分辨率封顶视频 `RenderTexture`，绝不跳过视频；可选更低分辨率与降采样模糊）  
+> 3. **魔王曲 2K (2560×1440) VP8 过场 CG 与特效卡顿**（Layer 7：启动及标题场景保留原版 `skipOnDrop`，其他已识别场景继续启用滞后丢帧；可按屏幕分辨率封顶视频 `RenderTexture`；可选更低分辨率与降采样模糊）
 > 4. **FMOD 高采样率兼容、缓冲诊断与可选调节**（Layer 9：将游戏获得的设备采样率限制在 FMOD 192 kHz 上限内；DSP 缓冲调节仍为可选项）
 >
 > 支持 **Windows**、**Linux / Steam Deck (Proton)**、**macOS (CrossOver / Whisky / Wine)** —— 装上即生效，零修改游戏原文件，**100% 保持原版音游判定与成绩合法性**，**原生兼容 BepInEx 6 (IL2CPP) 与其他 Mod 共存**，免疫后续版本混淆更新。
@@ -116,13 +116,13 @@ flowchart LR
     SkipPhys --> Flush["Update 结束前统一 Flush 最终视觉属性<br/>[Layer 2] 进程级焦点感知 Cursor.set_* 去重（兼容 BongoCat 等置顶悬浮窗）"]
     MenuPhys --> Flush
     Scene["GameScene::OnDestroy()<br/>(歌曲结束 / 重开 / 退出)"] --> Reap["[Layer 6] 补齐遗漏的音频时钟线程停止与 FMOD 句柄释放<br/>(isRunning=false -> mre.Set -> Join(500ms) -> Dispose)"]
-    Video["VideoPlayer / Boss CG<br/>& RenderTexture 生命周期"] --> VidFix["[Layer 7] 强制 skipOnDrop + 按屏幕分辨率等比封顶 2560×1440 RT（绝不跳过视频）<br/>[Layer 8] 补全 C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect 的 Object.Destroy(rt)<br/>[Layer 9] FMOD 高采样率兼容（游戏采样率上限 192 kHz）+ 可选 DSP 缓冲覆盖"]
+    Video["VideoPlayer / Boss CG<br/>& RenderTexture 生命周期"] --> VidFix["[Layer 7] 启动及标题场景保留原值，其他已识别场景启用 skipOnDrop + 可按屏幕分辨率等比封顶视频 RT<br/>[Layer 8] 补全 C2DVideoPlayer / GenericMeshVideoPlayer / JudgementLineMeshEffect 的 Object.Destroy(rt)<br/>[Layer 9] FMOD 高采样率兼容（游戏采样率上限 192 kHz）+ 可选 DSP 缓冲覆盖"]
     BossVfx["GameScene::Update() /<br/>12 套魔王曲 SpecialScene_* 特效"] --> VfxFix["[Layer 10] 无损材质 LocalKeyword 事务差量去重（每帧最多 22 次 OFF->ON 颠簸 -> 0）<br/>[Layer 11] 可选白名单缩放 _SpecialScene_*_TempRT / 判定线模糊 RenderGraph 纹理"]
 ```
 
 ### 为什么 100% 不影响原版判定与成绩合法性？
 - **打歌输入流绝对零篡改**：永不合并、丢弃或改写打歌期间（`CursorMode.Locked`）的任何原始 `MousePosition` 数据包，每一个包的 `StopwatchTime`、`DeltaVector2Value`、方向反转触发的 `FlickWindow.Clear()`与逐包 `EvaluateChart()` 均不由输入优化改写。
-- **绝不跳过任何视频**：Layer 7 仅保证解码滞后时安全丢帧（`skipOnDrop=true`）并把超出显示器的 2560×1440 离屏 RT 等比缩放到屏幕尺寸，任何过场 / 魔王曲 BGA 均完整播放。
+- **不跳过整段视频**：Layer 7 允许已识别的其他场景在播放滞后时丢帧（`skipOnDrop=true`）；启动、标题场景及标题背景片段 `Main-Title-Bg-V3-Loop` 保留原值；识别不到场景或片段时也不改写。视频 `RenderTexture` 限幅仍由原有配置独立控制。
 - **Layer 6 & Layer 8 仅在销毁旧对象/场景时运行**：严格后置执行，**绝不触碰活跃音频线程或正在渲染的 `RenderTexture`**；且具备前向兼容性，若未来官方修复了泄漏会自动无操作。
 - **Layer 10 严格保证 0 画面差异**：延迟的 `DisableKeyword` 在 `GameScene::Update()` 退出前 100% 落盘（早于 `LateUpdate` 与渲染），`Unknown` 初始态永不吞掉 `EnableKeyword`，`IsKeywordEnabled` 读前自动定点 Flush，`set_shader` 与 `GameScene::OnDestroy` 自动清缓存。
 - **零硬编码偏移、零混淆符号名、零后台线程**：各 Hook 的目标方法、IL2CPP ABI 头尺寸、枚举常量、`InputEvent` / `RingBuffer<T>`、`RenderTextureDescriptor`、`RenderTexture` 字段及 `GameScene` 音频追踪器布局均通过未混淆公开符号在运行时动态结构反射；初始化线程完成后立即退出（**0 常驻后台线程**），不修改任何游戏原文件或存档。
@@ -234,9 +234,9 @@ In Falsus Performance Patch v1.4.0 starting (hid.dll proxy)
 | `coalesce_menu_mouse` | `1` | Layer 4：仅在非锁光标菜单内合并单帧连续 `MousePosition`（打歌永不合并） |
 | `batch_gameplay_visuals` | `1` | Layer 5：打歌期间对单帧内重复触发的光标 `Transform`（含 `get_position` 读前局部同步）、`Component.transform` 与 `Material`（`SetFloat` / `SetTextureOffset` / `set_color`）属性批处理去重 |
 | `fix_audio_thread_leak` | `1` | Layer 6：修复 `GameScene::OnDestroy()` 泄漏 1000 Hz 音频时钟线程与 FMOD 句柄的官方 Bug |
-| `optimize_video_player` | `1` | Layer 7A（默认开启，无损）：确保 `VideoPlayer.skipOnDrop=true` 并启用视频 `RenderTexture` 分辨率封顶（**绝不跳过视频**） |
-| `video_rt_cap_to_screen` | `1` | Layer 7A（默认开启，无损）：将超分辨率 2560×1440 视频 `RenderTexture` 等比封顶至当前屏幕分辨率（1080p 显存带宽直降 44%） |
-| `video_rt_max_height` | `0` | Layer 7B（默认关闭，低配/CrossOver 可选）：视频 `RenderTexture` 硬上限高度（`0` = 仅按屏幕封顶；如设为 `720` 或 `540` 可进一步降负） |
+| `optimize_video_player` | `1` | Layer 7A（默认开启）：只对已识别的其他场景和片段启用 `skipOnDrop`（不改标题背景片段），并允许按下列选项限制视频 `RenderTexture` 尺寸 |
+| `video_rt_cap_to_screen` | `1` | Layer 7A（默认开启）：启用 `optimize_video_player` 时，将经 `VideoPlayer.targetTexture` 赋值且超出当前画面尺寸的视频 `RenderTexture` 等比缩小。不限于魔王曲；`skipOnDrop` 的场景和片段豁免不适用于此选项。 |
+| `video_rt_max_height` | `0` | Layer 7B（默认关闭，低配/CrossOver 可选）：视频 `RenderTexture` 的额外高度上限（如 `720` 或 `540`），可与按屏幕限幅同时启用；`0` 仅关闭额外高度上限。 |
 | `reduce_post_process_blur` | `0` | Layer 7B（默认关闭，可选）：设为 `1` 时强制 `BlurRendererFeature` 改走游戏自带的降采样模糊路径而非全分辨率高质模糊 |
 | `fix_rt_leak` | `1` | Layer 8（默认开启，无损）：在 `C2DVideoPlayer.OnDestroy`、`GenericMeshVideoPlayer.OnDestroy`、`JudgementLineMeshEffect.OnDisable` 后补调 `Object.Destroy()` 回收泄漏的原生 `RenderTexture` |
 | `fmod_dsp_buffer_length` | `0` | Layer 9（默认关闭，可选）：覆盖 FMOD DSP Buffer 采样数（`0` = 保持原版 `256`；CrossOver 音频抖动时可尝试 `512`） |
